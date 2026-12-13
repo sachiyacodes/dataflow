@@ -1,30 +1,31 @@
 # DataFlow — End-to-End E-Commerce ELT Case Study
 
-> **Status: Complete & verified on live Postgres 16 + `dbt build` across all 25 months of real Olist data** (local Docker `postgres:16-alpine` + GitHub Actions CI).
+> **Status: Complete & verified on live Postgres 16 + `dbt build` (4 star-schema models + 17 data tests including referential integrity) across all 25 months of real Olist data.**
 
-## 1. Question & Provenance
-- **Question:** Can the pipeline ingest changing data, recover from mid-write failure, and produce reconciled star-schema tables?
+## 1. Traceability & Scope
 - **Pre-run pass-conditions commit:** `1c4f817` (`docs/pass-conditions.md`).
-- **Dataset:** Olist Brazilian E-Commerce (Kaggle, 2016–2018, CC BY-NC-SA 4.0). Raw CSVs are git-ignored. Failure, interruption, late-record, and schema-break tests in CI are **synthetic**.
+- **Rule-change commit:** `08b05a9` (null `review_score` allowed, `quarantine_order_items` added, composite quarantine PKs).
+- **Postgres `NaN → TIMESTAMP` + grain fix commit:** `e26ff90` (CI green on GitHub Actions).
+- **Models built (`dbt`):** `dim_customer` (`98,832`), `dim_product` (`32,945`), `dim_seller` (`3,092`), `fct_order_items` (`112,643`). *(Note: staging layer is omitted as a recorded scope simplification; `marts` read directly from validated `raw.*` tables.)*
 
-## 2. Full Real Olist Reconciliation (25 Monthly Drops, Postgres 16 + `dbt build`)
+## 2. Pass-Condition Verification Table
 
-| Stage | Orders | Order Items | Price (BRL) | Freight (BRL) |
-|---|---:|---:|---:|---:|
-| **Raw CSVs (`data/raw/`)** | `99,441` | `112,650` | `13,591,643.70` | `2,251,909.54` |
-| **Loaded (`raw.*` on Postgres 16)** | `98,832` | `112,643` | `13,589,636.01` | `2,251,776.74` |
-| **Quarantined (`unavailable` / `parent_order_quarantined`)** | `609` | `7` | `2,007.69` | `132.80` |
-| **Mart (`marts.fct_order_items` via `dbt build`)** | — | `112,643` | `13,589,636.01` | `2,251,776.74` |
-| **Mart + Quarantined vs Raw CSV** | **`99,441` (`0` diff)** | **`112,650` (`0` diff)** | **`13,591,643.70` (`0.00` diff)** | **`2,251,909.54` (`0.00` diff)** |
+| # | Pass Condition | Environment / Data | Result |
+|---:|---|---|---|
+| 1 | Rerun idempotency (incl. quarantine counts) | Real Olist (Postgres 16) + Synthetic CI (Postgres 16) | **PASS** (`0` new rows; `rerun_identical: true`) |
+| 2 | Mid-write crash recovery (atomic rollback + resume) | **Synthetic** (Postgres 16 CI) | **PASS** |
+| 3 | Late JSON status & changed `review_score` upserts | **Synthetic** (Postgres 16 CI) | **PASS** (`shipped→delivered`, `3→5`, `1` row) |
+| 4 | Breaking schema (renamed, extra, bad type) + alert | **Synthetic** (Postgres 16 CI) | **PASS** (`SchemaContractError` + `ALERT`, `0` mutation) |
+| 5 | Exact source-to-mart + quarantine reconciliation | Real Olist (Postgres 16) + Synthetic CI | **PASS** (`0` row diff, `0.00 BRL` diff) |
+| 6 | Grain, `not_null`, & referential integrity (`dbt build`) | Real Olist (Postgres 16) + Synthetic CI | **PASS** (`PASS=21, ERROR=0`, incl. 3 `relationships` RI tests) |
 
-- **`dbt build` (Pass 1 & Pass 2):** `1` table model + `6` data tests (`not_null`, composite `unique` on `order_item_key`) → **`PASS=7, WARN=0, ERROR=0, SKIP=0`**.
-- **Second identical pass (same Postgres 16 DB, no reset):** `0` new orders inserted; `raw_orders` (`98,832`), `quarantine_orders` (`609`), `quarantine_order_items` (`7`), and `marts.fct_order_items` (`112,643` rows / `13,589,636.01 BRL`) all stayed **100% identical**.
+## 3. Real Olist Reconciliation (25 Monthly Drops, Postgres 16 + `dbt build`)
+- **Orders:** `98,832` loaded + `609` quarantined (`unavailable` business rule) = **`99,441`** CSV rows (`0` diff).
+- **Order Items:** `112,643` in `marts.fct_order_items` + `7` quarantined (`parent_order_quarantined`) = **`112,650`** CSV rows (`0` diff).
+- **Money (BRL):** Price `13,589,636.01 + 2,007.69 = 13,591,643.70` (`0.00` diff); Freight `2,251,776.74 + 132.80 = 2,251,909.54` (`0.00` diff).
 
-## 3. Four Real Bugs Caught by Running Real Data on Postgres 16
-Every synthetic CI test passed before real Olist touched Postgres 16. Running real data exposed four genuine bugs:
-1. **Unreviewed orders & orphan mart items:** `754` real orders had `NULL` `review_score` and were wrongly rejected; another `609` orders had Olist's `unavailable` status (excluded as an explicit business rule), leaving `7` items orphaned. **Fix:** allowed `NULL` `review_score` and added `quarantine_order_items` (`parent_order_quarantined`) so `source == mart + quarantined` reconciles to `0.00 BRL`.
-2. **Quarantine rerun duplication:** On Pass 2, `quarantine_orders` doubled (`1,363 → 2,726`) because it lacked a primary key / `ON CONFLICT DO NOTHING`. **Fix:** added composite primary keys and asserted quarantine counts in Gate 1.
-3. **Postgres `TIMESTAMP` strictness:** Undelivered real Olist orders had `NaN` in `order_delivered_customer_date`; SQLite accepted it silently, but Postgres 16 threw `DatatypeMismatch: double precision`. **Fix:** explicit `NaN → None` coercion for nullable columns.
-4. **Wrong `dbt` grain test:** Synthetic fixtures had 1 item per order, so `unique` on `order_id` passed in CI—but real Olist failed with **`9,802` multi-item orders**. **Fix:** added composite `order_item_key = order_id || '-' || order_item_id` and tested `unique` on the true grain.
-
-*(Minor tooling notes: CI #2 failed lint on an unused `pandas` import; Windows SQLite temp-dir cleanup required `ignore_cleanup_errors=True`.)*
+## 4. Four Real Bugs Caught on Real Data
+1. **Unreviewed orders & orphan mart items *(caught on SQLite)*:** `754` valid orders had `NULL` `review_score`; `609` `unavailable` orders left `7` orphan items. Fixed in `08b05a9`.
+2. **Quarantine rerun duplication *(caught on SQLite)*:** `quarantine_orders` doubled (`1,363 → 2,726`) on Pass 2. Fixed in `08b05a9`.
+3. **Postgres `TIMESTAMP` strictness *(caught on Postgres 16)*:** `NaN` in `order_delivered_customer_date` failed `DatatypeMismatch`. Fixed in `e26ff90`.
+4. **Wrong `dbt` grain test *(caught on Postgres 16 + `dbt build`)*:** `unique` on `order_id` failed on `9,802` real multi-item orders. Fixed with composite `order_item_key` in `e26ff90`.

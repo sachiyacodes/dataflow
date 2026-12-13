@@ -1,22 +1,47 @@
 version: 2
 
 models:
+  - name: dim_customer
+    columns:
+      - name: customer_id
+        tests: [not_null, unique]
+
+  - name: dim_seller
+    columns:
+      - name: seller_id
+        tests: [not_null, unique]
+
+  - name: dim_product
+    columns:
+      - name: product_id
+        tests: [not_null, unique]
+
   - name: fct_order_items
     description: "Star-schema fact table built from raw Postgres tables loaded by dataflow.warehouse"
     columns:
       - name: order_item_key
-        tests:
-          - not_null
-          - unique
+        tests: [not_null, unique]
       - name: order_id
-        tests:
-          - not_null
+        tests: [not_null]
       - name: customer_id
         tests:
           - not_null
+          - relationships:
+              to: ref('dim_customer')
+              field: customer_id
+      - name: seller_id
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_seller')
+              field: seller_id
+      - name: product_id
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_product')
+              field: product_id
       - name: price_brl
-        tests:
-          - not_null
+        tests: [not_null]
       - name: price_usd
-        tests:
-          - not_null
+        tests: [not_null]
