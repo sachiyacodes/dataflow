@@ -11,18 +11,26 @@ jobs:
           POSTGRES_PASSWORD: dataflow_local
           POSTGRES_DB: dataflow
         ports:
-          - 5432:5432
+          - "5432:5432"
         options: >-
           --health-cmd pg_isready
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+    env:
+      DATABASE_URL: postgresql://dataflow:dataflow_local@127.0.0.1:5432/dataflow
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_USER: dataflow
+      POSTGRES_PASSWORD: dataflow_local
+      POSTGRES_DB: dataflow
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install -e ".[dev,postgres]" dbt-postgres
-      - run: ruff check src tests app airflow
-      - run: pytest -q
-      - run: python -m dataflow.cli demo
+      - run: ruff check src tests app airflow scripts
+      - run: pytest -v -s
+      - name: Run dbt build (models + grain/null tests) on Postgres 16
+        working-directory: dbt
+        run: dbt build --profiles-dir .

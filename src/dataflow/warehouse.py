@@ -175,6 +175,138 @@ def load_monthly_drop(db_path: Path, drop_dir: Path, month: str) -> dict:
     }
 
 
+PG_SCHEMA_SQL = """
+CREATE SCHEMA IF NOT EXISTS raw;
+CREATE TABLE IF NOT EXISTS raw.etl_watermarks (
+    pipeline_name TEXT PRIMARY KEY,
+    last_month TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS raw.raw_orders (
+    order_id TEXT PRIMARY KEY,
+    customer_id TEXT NOT NULL,
+    customer_state TEXT NOT NULL,
+    order_status TEXT NOT NULL,
+    order_purchase_timestamp TIMESTAMP NOT NULL,
+    order_delivered_customer_date TIMESTAMP,
+    order_estimated_delivery_date TIMESTAMP,
+    payment_type TEXT,
+    review_score INTEGER
+);
+CREATE TABLE IF NOT EXISTS raw.raw_order_items (
+    order_id TEXT NOT NULL,
+    order_item_id INTEGER NOT NULL,
+    product_id TEXT NOT NULL,
+    product_category TEXT NOT NULL,
+    seller_id TEXT NOT NULL,
+    seller_state TEXT NOT NULL,
+    price_brl NUMERIC(14,2) NOT NULL,
+    freight_brl NUMERIC(14,2) NOT NULL,
+    PRIMARY KEY (order_id, order_item_id)
+);
+CREATE TABLE IF NOT EXISTS raw.raw_fx_rates (
+    rate_date DATE PRIMARY KEY,
+    brl_per_usd NUMERIC(10,4) NOT NULL
+);
+CREATE TABLE IF NOT EXISTS raw.quarantine_orders (
+    batch_month TEXT NOT NULL,
+    order_id TEXT,
+    rejection_reason TEXT NOT NULL
+);
+"""
+
+
+def load_monthly_drop_postgres(
+    database_url: str,
+    drop_dir: Path,
+    month: str,
+    fail_mid_write: bool = False,
+) -> dict:
+    """Shared validation/quarantine/upsert loader targeting Postgres 16 inside one atomic transaction."""
+    import psycopg
+
+    orders_raw = pd.read_csv(drop_dir / "orders.csv")
+    validate_orders_schema(orders_raw)
+    items_raw = pd.read_csv(drop_dir / "order_items.csv")
+    fx_raw = pd.read_csv(drop_dir / "fx_rates.csv")
+    status_events = json.loads((drop_dir / "status_events.json").read_text(encoding="utf-8"))
+
+    orders_ok, orders_bad = validate_orders(orders_raw)
+    items_ok, items_bad = validate_order_items(items_raw)
+
+    with psycopg.connect(database_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute(PG_SCHEMA_SQL)
+            cur.execute("SELECT COUNT(*) FROM raw.raw_orders")
+            before_orders = int(cur.fetchone()[0])
+
+            cur.executemany(
+                """INSERT INTO raw.raw_orders VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT (order_id) DO UPDATE SET
+                     order_status = EXCLUDED.order_status,
+                     order_delivered_customer_date = EXCLUDED.order_delivered_customer_date,
+                     review_score = EXCLUDED.review_score""",
+                list(
+                    orders_ok[
+                        [
+                            "order_id", "customer_id", "customer_state", "order_status",
+                            "order_purchase_timestamp", "order_delivered_customer_date",
+                            "order_estimated_delivery_date", "payment_type", "review_score",
+                        ]
+                    ].itertuples(index=False, name=None)
+                ),
+            )
+            if fail_mid_write:
+                raise RuntimeError("Simulated mid-write crash after raw_orders upsert (transaction must roll back)")
+
+            cur.executemany(
+                """INSERT INTO raw.raw_order_items VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT (order_id, order_item_id) DO UPDATE SET
+                     price_brl = EXCLUDED.price_brl, freight_brl = EXCLUDED.freight_brl""",
+                list(
+                    items_ok[
+                        [
+                            "order_id", "order_item_id", "product_id", "product_category",
+                            "seller_id", "seller_state", "price_brl", "freight_brl",
+                        ]
+                    ].itertuples(index=False, name=None)
+                ),
+            )
+            cur.executemany(
+                """INSERT INTO raw.raw_fx_rates VALUES (%s,%s)
+                   ON CONFLICT (rate_date) DO UPDATE SET brl_per_usd = EXCLUDED.brl_per_usd""",
+                list(fx_raw[["rate_date", "brl_per_usd"]].itertuples(index=False, name=None)),
+            )
+            if not orders_bad.empty:
+                cur.executemany(
+                    "INSERT INTO raw.quarantine_orders VALUES (%s,%s,%s)",
+                    [(month, str(r.order_id), str(r.rejection_reason)) for r in orders_bad.itertuples(index=False)],
+                )
+            for ev in status_events:
+                cur.execute(
+                    "UPDATE raw.raw_orders SET order_status = %s WHERE order_id = %s",
+                    (ev["new_status"], ev["order_id"]),
+                )
+            cur.execute(
+                """INSERT INTO raw.etl_watermarks (pipeline_name, last_month, updated_at)
+                   VALUES ('olist_pipeline', %s, NOW())
+                   ON CONFLICT (pipeline_name) DO UPDATE SET last_month = EXCLUDED.last_month, updated_at = NOW()""",
+                (month,),
+            )
+            cur.execute("SELECT COUNT(*) FROM raw.raw_orders")
+            after_orders = int(cur.fetchone()[0])
+
+    return {
+        "month": month,
+        "orders_input": len(orders_raw),
+        "orders_valid": len(orders_ok),
+        "orders_quarantined": len(orders_bad),
+        "items_quarantined": len(items_bad),
+        "new_orders_inserted": after_orders - before_orders,
+        "total_raw_orders": after_orders,
+    }
+
+
 def export_marts(db_path: Path, export_dir: Path) -> Path:
     """Export fct_order_items to Parquet for downstream OptiChain consumption."""
     export_dir.mkdir(parents=True, exist_ok=True)

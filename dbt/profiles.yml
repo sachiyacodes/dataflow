@@ -1,0 +1,12 @@
+dataflow:
+  target: ci
+  outputs:
+    ci:
+      type: postgres
+      host: "{{ env_var('POSTGRES_HOST', '127.0.0.1') }}"
+      user: "{{ env_var('POSTGRES_USER', 'dataflow') }}"
+      password: "{{ env_var('POSTGRES_PASSWORD', 'dataflow_local') }}"
+      port: 5432
+      dbname: "{{ env_var('POSTGRES_DB', 'dataflow') }}"
+      schema: marts
+      threads: 2
