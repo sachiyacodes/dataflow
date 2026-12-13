@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 import pandas as pd
 
-from dataflow.contracts import validate_order_items, validate_orders
+from dataflow.contracts import validate_order_items, validate_orders, validate_orders_schema
 
 
 SCHEMA_SQL = """
@@ -102,6 +102,7 @@ def load_monthly_drop(db_path: Path, drop_dir: Path, month: str) -> dict:
     """Validate, quarantine, idempotently upsert a monthly drop, apply JSON status updates, and rebuild marts."""
     init_warehouse(db_path)
     orders_raw = pd.read_csv(drop_dir / "orders.csv")
+    validate_orders_schema(orders_raw)
     items_raw = pd.read_csv(drop_dir / "order_items.csv")
     fx_raw = pd.read_csv(drop_dir / "fx_rates.csv")
     status_events = json.loads((drop_dir / "status_events.json").read_text(encoding="utf-8"))

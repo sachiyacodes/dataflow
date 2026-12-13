@@ -7,6 +7,32 @@ import pandas as pd
 
 VALID_STATUSES = {"created", "approved", "invoiced", "processing", "shipped", "delivered", "canceled"}
 
+REQUIRED_ORDER_COLS = [
+    "order_id", "customer_id", "customer_state", "order_status",
+    "order_purchase_timestamp", "order_delivered_customer_date",
+    "order_estimated_delivery_date", "payment_type", "review_score",
+]
+
+
+class SchemaContractError(ValueError):
+    """Raised when an incoming batch violates the expected column or type contract."""
+
+
+def validate_orders_schema(df: pd.DataFrame) -> None:
+    """Strict pre-load schema contract: rejects missing/renamed columns, unexpected extra columns, or bad types."""
+    cols = set(df.columns)
+    expected = set(REQUIRED_ORDER_COLS)
+    missing = sorted(expected - cols)
+    extra = sorted(cols - expected)
+    if missing:
+        raise SchemaContractError(f"Missing or renamed columns: {missing}")
+    if extra:
+        raise SchemaContractError(f"Unexpected extra columns: {extra}")
+    # Type check: review_score must be parseable as numeric (reject pure string garbage)
+    non_null = df["review_score"].dropna()
+    if not non_null.empty and pd.to_numeric(non_null, errors="coerce").isna().any():
+        raise SchemaContractError("Bad type in column 'review_score': non-numeric values found")
+
 
 def validate_orders(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Split incoming orders into (valid_df, quarantined_df_with_reason)."""

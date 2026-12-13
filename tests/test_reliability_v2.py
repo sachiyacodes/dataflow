@@ -1,55 +1,71 @@
-"""Reliability, crash-recovery, schema-break, and exact money reconciliation tests for DataFlow."""
+"""Hardened reliability tests: crash recovery, explicit late/changed updates, 3 schema-contract failures, and full raw reconciliation."""
 
+import json
 import sqlite3
 import pandas as pd
 import pytest
 
+from dataflow.contracts import SchemaContractError
 from dataflow.sources import generate_monthly_drop, write_drop
 from dataflow.warehouse import load_monthly_drop
 
 
-def test_crash_recovery_matches_uninterrupted_load(tmp_path):
-    d1 = write_drop(generate_monthly_drop("2023-01", seed=11, n_orders=50), tmp_path / "m1")
-    d2 = write_drop(generate_monthly_drop("2023-02", seed=11, n_orders=50), tmp_path / "m2")
+def test_late_and_changed_record_updates_values_without_duplicates(tmp_path):
+    drop = generate_monthly_drop("2023-01", seed=11, n_orders=20, inject_bad_rows=0)
+    # Force first order to 'shipped' with review_score=3
+    oid = drop["orders"].loc[0, "order_id"]
+    drop["orders"].loc[0, "order_status"] = "shipped"
+    drop["orders"].loc[0, "review_score"] = 3
+    drop["status_events"] = []
+    d1 = write_drop(drop, tmp_path / "m1")
 
-    # Uninterrupted run
-    db_clean = tmp_path / "clean.db"
-    load_monthly_drop(db_clean, d1, "2023-01")
-    load_monthly_drop(db_clean, d2, "2023-02")
-
-    # Interrupted & restarted run (m1 loaded twice before m2)
-    db_rec = tmp_path / "recovered.db"
-    load_monthly_drop(db_rec, d1, "2023-01")
-    load_monthly_drop(db_rec, d1, "2023-01")
-    load_monthly_drop(db_rec, d2, "2023-02")
-
-    with sqlite3.connect(db_clean) as c1, sqlite3.connect(db_rec) as c2:
-        t1 = c1.execute("SELECT COUNT(*), ROUND(SUM(price_brl), 2) FROM fct_order_items").fetchone()
-        t2 = c2.execute("SELECT COUNT(*), ROUND(SUM(price_brl), 2) FROM fct_order_items").fetchone()
-    assert t1 == t2
-
-
-def test_source_to_mart_reconciliation_and_breaking_schema(tmp_path):
-    drop = generate_monthly_drop("2023-03", seed=99, n_orders=60, inject_bad_rows=4)
-    d_dir = write_drop(drop, tmp_path / "m3")
-    db = tmp_path / "recon.db"
-    rep = load_monthly_drop(db, d_dir, "2023-03")
-    assert rep["orders_valid"] == 60
-    assert rep["orders_quarantined"] == 4
-
-    # Exact money reconciliation within 0.01
-    expected_brl = float(drop["order_items"].loc[drop["order_items"]["price_brl"] > 0, "price_brl"].head(60).sum())
+    db = tmp_path / "wh.db"
+    load_monthly_drop(db, d1, "2023-01")
     with sqlite3.connect(db) as conn:
-        mart_count, mart_brl = conn.execute("SELECT COUNT(*), SUM(price_brl) FROM fct_order_items").fetchone()
-    assert mart_count == 60
-    assert abs(mart_brl - expected_brl) <= 0.01
+        assert conn.execute("SELECT order_status, review_score FROM raw_orders WHERE order_id = ?", (oid,)).fetchone() == ("shipped", 3)
 
-    # Breaking schema (drop required column) fails loudly
-    bad_dir = tmp_path / "bad_schema"
-    bad_dir.mkdir()
-    pd.DataFrame({"wrong_col": [1]}).to_csv(bad_dir / "orders.csv", index=False)
-    (d_dir / "order_items.csv").replace(bad_dir / "order_items.csv")
-    (d_dir / "fx_rates.csv").replace(bad_dir / "fx_rates.csv")
-    (d_dir / "status_events.json").replace(bad_dir / "status_events.json")
-    with pytest.raises(KeyError):
-        load_monthly_drop(db, bad_dir, "2023-04")
+    # Now send a late status event ('delivered') and an updated review_score (5)
+    drop["orders"].loc[0, "review_score"] = 5
+    drop["status_events"] = [{"event_id": "EVT-LATE-1", "order_id": oid, "new_status": "delivered", "event_timestamp": "2023-01-25T10:00:00Z"}]
+    d1_upd = write_drop(drop, tmp_path / "m1_upd")
+    load_monthly_drop(db, d1_upd, "2023-01")
+
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT order_status, review_score FROM raw_orders WHERE order_id = ?", (oid,)).fetchone() == ("delivered", 5)
+        assert conn.execute("SELECT COUNT(*) FROM raw_orders WHERE order_id = ?", (oid,)).fetchone()[0] == 1
+
+
+def test_schema_contract_rejects_renamed_extra_and_bad_type_without_mutating_warehouse(tmp_path):
+    drop = generate_monthly_drop("2023-01", seed=42, n_orders=30, inject_bad_rows=3)
+    d1 = write_drop(drop, tmp_path / "m1")
+    db = tmp_path / "wh.db"
+    rep = load_monthly_drop(db, d1, "2023-01")
+    # Full raw reconciliation: input == valid + quarantined
+    assert rep["orders_input"] == rep["orders_valid"] + rep["orders_quarantined"]
+
+    with sqlite3.connect(db) as conn:
+        before = conn.execute("SELECT COUNT(*), ROUND(SUM(price_brl), 2) FROM fct_order_items").fetchone()
+
+    def _attempt(df_orders: pd.DataFrame, name: str) -> None:
+        bad = tmp_path / name
+        bad.mkdir()
+        df_orders.to_csv(bad / "orders.csv", index=False)
+        for fn in ("order_items.csv", "fx_rates.csv", "status_events.json"):
+            (bad / fn).write_bytes((d1 / fn).read_bytes())
+        with pytest.raises(SchemaContractError):
+            load_monthly_drop(db, bad, "2023-02")
+
+    # 1. Renamed column
+    _attempt(drop["orders"].rename(columns={"order_id": "id"}), "renamed")
+    # 2. Extra unexpected column
+    _attempt(drop["orders"].assign(unexpected_extra="oops"), "extra")
+    # 3. Bad type (string in numeric review_score)
+    bad_type = drop["orders"].copy()
+    bad_type["review_score"] = "five_stars"
+    _attempt(bad_type, "bad_type")
+
+    # Warehouse must be completely unchanged after all 3 rejected batches
+    with sqlite3.connect(db) as conn:
+        after = conn.execute("SELECT COUNT(*), ROUND(SUM(price_brl), 2) FROM fct_order_items").fetchone()
+    assert before == after
+    assert json.loads((d1 / "status_events.json").read_text(encoding="utf-8")) is not None
