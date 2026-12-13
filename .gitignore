@@ -7,5 +7,8 @@ data/raw/
 data/landing/
 data/landing_olist_real/
 data/warehouse/
+dbt/.user.yml
+dbt/logs/
+dbt/target/
 exports/
 *.egg-info/
