@@ -1,5 +1,6 @@
 -- Star-schema fact model for Olist order items with FX conversion and delivery SLA flags
 SELECT
+    i.order_id || '-' || i.order_item_id AS order_item_key,
     i.order_id,
     i.order_item_id,
     o.customer_id,

@@ -292,8 +292,10 @@ def load_monthly_drop_postgres(
                 [
                     (
                         r.order_id, r.customer_id, r.customer_state, r.order_status,
-                        r.order_purchase_timestamp, r.order_delivered_customer_date,
-                        r.order_estimated_delivery_date, r.payment_type,
+                        r.order_purchase_timestamp,
+                        None if pd.isna(r.order_delivered_customer_date) else r.order_delivered_customer_date,
+                        None if pd.isna(r.order_estimated_delivery_date) else r.order_estimated_delivery_date,
+                        None if pd.isna(r.payment_type) else r.payment_type,
                         None if pd.isna(r.review_score) else int(r.review_score),
                     )
                     for r in orders_ok.itertuples(index=False)

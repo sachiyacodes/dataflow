@@ -4,10 +4,13 @@ models:
   - name: fct_order_items
     description: "Star-schema fact table built from raw Postgres tables loaded by dataflow.warehouse"
     columns:
-      - name: order_id
+      - name: order_item_key
         tests:
           - not_null
           - unique
+      - name: order_id
+        tests:
+          - not_null
       - name: customer_id
         tests:
           - not_null
