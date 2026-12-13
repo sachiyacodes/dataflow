@@ -30,7 +30,9 @@ jobs:
           python-version: "3.12"
       - run: pip install -e ".[dev,postgres]" dbt-postgres
       - run: ruff check src tests app airflow scripts
-      - run: pytest -v -s
+      - run: pytest -v -s -rs
       - name: Run dbt build (models + grain/null tests) on Postgres 16
         working-directory: dbt
         run: dbt build --profiles-dir .
+      - name: Reconcile marts.fct_order_items against raw.raw_order_items (rows, money, keys)
+        run: python scripts/reconcile_mart_pg.py
