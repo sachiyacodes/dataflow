@@ -1,7 +1,6 @@
 """Gates 1-5 executed against live Postgres 16 via the shared warehouse loader (runs in CI when DATABASE_URL is set)."""
 
 import os
-import pandas as pd
 import pytest
 
 from dataflow.contracts import SchemaContractError
