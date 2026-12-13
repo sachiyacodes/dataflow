@@ -6,7 +6,7 @@
 - **Pre-run pass-conditions commit:** `1c4f817` (`docs/pass-conditions.md`).
 - **Rule-change commit:** `08b05a9` (null `review_score` allowed, `quarantine_order_items` added, composite quarantine PKs).
 - **Postgres `NaN → TIMESTAMP` + grain fix commit:** `e26ff90` (CI green on GitHub Actions).
-- **Models built (`dbt`):** `dim_customer` (`98,832`), `dim_product` (`32,945`), `dim_seller` (`3,092`), `fct_order_items` (`112,643`). *(Note: staging layer is omitted as a recorded scope simplification; `marts` read directly from validated `raw.*` tables.)*
+- **Models built (`dbt`):** `dim_customer` (`98,832` — **order-scoped `customer_id` grain**, 1 per loaded order; in Olist `customer_unique_id` identifies distinct persons, not `customer_id`), `dim_product` (`32,945`), `dim_seller` (`3,092`), `fct_order_items` (`112,643`). *(Note: staging layer is omitted as a recorded scope simplification; `marts` read directly from validated `raw.*` tables.)*
 
 ## 2. Pass-Condition Verification Table
 
