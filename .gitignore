@@ -5,6 +5,7 @@ __pycache__/
 .ruff_cache/
 data/raw/
 data/landing/
+data/landing_olist_real/
 data/warehouse/
 exports/
 *.egg-info/

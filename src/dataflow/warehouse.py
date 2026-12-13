@@ -48,8 +48,19 @@ CREATE TABLE IF NOT EXISTS raw_fx_rates (
 
 CREATE TABLE IF NOT EXISTS quarantine_orders (
     batch_month TEXT NOT NULL,
-    order_id TEXT,
-    rejection_reason TEXT NOT NULL
+    order_id TEXT NOT NULL,
+    rejection_reason TEXT NOT NULL,
+    PRIMARY KEY (batch_month, order_id)
+);
+
+CREATE TABLE IF NOT EXISTS quarantine_order_items (
+    batch_month TEXT NOT NULL,
+    order_id TEXT NOT NULL,
+    order_item_id INTEGER NOT NULL,
+    price_brl REAL,
+    freight_brl REAL,
+    rejection_reason TEXT NOT NULL,
+    PRIMARY KEY (batch_month, order_id, order_item_id)
 );
 """
 
@@ -108,7 +119,13 @@ def load_monthly_drop(db_path: Path, drop_dir: Path, month: str) -> dict:
     status_events = json.loads((drop_dir / "status_events.json").read_text(encoding="utf-8"))
 
     orders_ok, orders_bad = validate_orders(orders_raw)
-    items_ok, items_bad = validate_order_items(items_raw)
+    items_ok_raw, items_bad = validate_order_items(items_raw)
+    valid_order_ids = set(orders_ok["order_id"].astype(str))
+    orphan_mask = ~items_ok_raw["order_id"].astype(str).isin(valid_order_ids)
+    items_orphan = items_ok_raw.loc[orphan_mask].copy()
+    items_orphan["rejection_reason"] = "parent_order_quarantined"
+    items_ok = items_ok_raw.loc[~orphan_mask].copy()
+    items_bad_all = pd.concat([items_bad, items_orphan], ignore_index=True)
 
     with sqlite3.connect(db_path) as conn:
         before_orders = conn.execute("SELECT COUNT(*) FROM raw_orders").fetchone()[0]
@@ -119,13 +136,15 @@ def load_monthly_drop(db_path: Path, drop_dir: Path, month: str) -> dict:
                  order_status=excluded.order_status,
                  order_delivered_customer_date=excluded.order_delivered_customer_date,
                  review_score=excluded.review_score""",
-            orders_ok[
-                [
-                    "order_id", "customer_id", "customer_state", "order_status",
-                    "order_purchase_timestamp", "order_delivered_customer_date",
-                    "order_estimated_delivery_date", "payment_type", "review_score",
-                ]
-            ].itertuples(index=False, name=None),
+            [
+                (
+                    r.order_id, r.customer_id, r.customer_state, r.order_status,
+                    r.order_purchase_timestamp, r.order_delivered_customer_date,
+                    r.order_estimated_delivery_date, r.payment_type,
+                    None if pd.isna(r.review_score) else int(r.review_score),
+                )
+                for r in orders_ok.itertuples(index=False)
+            ],
         )
         conn.executemany(
             """INSERT INTO raw_order_items VALUES (?,?,?,?,?,?,?,?)
@@ -145,8 +164,16 @@ def load_monthly_drop(db_path: Path, drop_dir: Path, month: str) -> dict:
         )
         if not orders_bad.empty:
             conn.executemany(
-                "INSERT INTO quarantine_orders VALUES (?,?,?)",
+                "INSERT INTO quarantine_orders VALUES (?,?,?) ON CONFLICT(batch_month, order_id) DO NOTHING",
                 [(month, str(r.order_id), str(r.rejection_reason)) for r in orders_bad.itertuples(index=False)],
+            )
+        if not items_bad_all.empty:
+            conn.executemany(
+                "INSERT INTO quarantine_order_items VALUES (?,?,?,?,?,?) ON CONFLICT(batch_month, order_id, order_item_id) DO NOTHING",
+                [
+                    (month, str(r.order_id), int(r.order_item_id), float(r.price_brl), float(r.freight_brl), str(r.rejection_reason))
+                    for r in items_bad_all.itertuples(index=False)
+                ],
             )
         # Apply late-arriving JSON status events
         for ev in status_events:
@@ -168,7 +195,7 @@ def load_monthly_drop(db_path: Path, drop_dir: Path, month: str) -> dict:
         "orders_input": len(orders_raw),
         "orders_valid": len(orders_ok),
         "orders_quarantined": len(orders_bad),
-        "items_quarantined": len(items_bad),
+        "items_quarantined": len(items_bad_all),
         "new_orders_inserted": after_orders - before_orders,
         "total_raw_orders": after_orders,
         "fct_order_items_rows": mart_rows,
@@ -210,8 +237,18 @@ CREATE TABLE IF NOT EXISTS raw.raw_fx_rates (
 );
 CREATE TABLE IF NOT EXISTS raw.quarantine_orders (
     batch_month TEXT NOT NULL,
-    order_id TEXT,
-    rejection_reason TEXT NOT NULL
+    order_id TEXT NOT NULL,
+    rejection_reason TEXT NOT NULL,
+    PRIMARY KEY (batch_month, order_id)
+);
+CREATE TABLE IF NOT EXISTS raw.quarantine_order_items (
+    batch_month TEXT NOT NULL,
+    order_id TEXT NOT NULL,
+    order_item_id INTEGER NOT NULL,
+    price_brl NUMERIC(14,2),
+    freight_brl NUMERIC(14,2),
+    rejection_reason TEXT NOT NULL,
+    PRIMARY KEY (batch_month, order_id, order_item_id)
 );
 """
 
@@ -232,7 +269,13 @@ def load_monthly_drop_postgres(
     status_events = json.loads((drop_dir / "status_events.json").read_text(encoding="utf-8"))
 
     orders_ok, orders_bad = validate_orders(orders_raw)
-    items_ok, items_bad = validate_order_items(items_raw)
+    items_ok_raw, items_bad = validate_order_items(items_raw)
+    valid_order_ids = set(orders_ok["order_id"].astype(str))
+    orphan_mask = ~items_ok_raw["order_id"].astype(str).isin(valid_order_ids)
+    items_orphan = items_ok_raw.loc[orphan_mask].copy()
+    items_orphan["rejection_reason"] = "parent_order_quarantined"
+    items_ok = items_ok_raw.loc[~orphan_mask].copy()
+    items_bad_all = pd.concat([items_bad, items_orphan], ignore_index=True)
 
     with psycopg.connect(database_url) as conn:
         with conn.cursor() as cur:
@@ -246,15 +289,15 @@ def load_monthly_drop_postgres(
                      order_status = EXCLUDED.order_status,
                      order_delivered_customer_date = EXCLUDED.order_delivered_customer_date,
                      review_score = EXCLUDED.review_score""",
-                list(
-                    orders_ok[
-                        [
-                            "order_id", "customer_id", "customer_state", "order_status",
-                            "order_purchase_timestamp", "order_delivered_customer_date",
-                            "order_estimated_delivery_date", "payment_type", "review_score",
-                        ]
-                    ].itertuples(index=False, name=None)
-                ),
+                [
+                    (
+                        r.order_id, r.customer_id, r.customer_state, r.order_status,
+                        r.order_purchase_timestamp, r.order_delivered_customer_date,
+                        r.order_estimated_delivery_date, r.payment_type,
+                        None if pd.isna(r.review_score) else int(r.review_score),
+                    )
+                    for r in orders_ok.itertuples(index=False)
+                ],
             )
             if fail_mid_write:
                 raise RuntimeError("Simulated mid-write crash after raw_orders upsert (transaction must roll back)")
@@ -279,8 +322,16 @@ def load_monthly_drop_postgres(
             )
             if not orders_bad.empty:
                 cur.executemany(
-                    "INSERT INTO raw.quarantine_orders VALUES (%s,%s,%s)",
+                    "INSERT INTO raw.quarantine_orders VALUES (%s,%s,%s) ON CONFLICT (batch_month, order_id) DO NOTHING",
                     [(month, str(r.order_id), str(r.rejection_reason)) for r in orders_bad.itertuples(index=False)],
+                )
+            if not items_bad_all.empty:
+                cur.executemany(
+                    "INSERT INTO raw.quarantine_order_items VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (batch_month, order_id, order_item_id) DO NOTHING",
+                    [
+                        (month, str(r.order_id), int(r.order_item_id), float(r.price_brl), float(r.freight_brl), str(r.rejection_reason))
+                        for r in items_bad_all.itertuples(index=False)
+                    ],
                 )
             for ev in status_events:
                 cur.execute(
@@ -301,7 +352,7 @@ def load_monthly_drop_postgres(
         "orders_input": len(orders_raw),
         "orders_valid": len(orders_ok),
         "orders_quarantined": len(orders_bad),
-        "items_quarantined": len(items_bad),
+        "items_quarantined": len(items_bad_all),
         "new_orders_inserted": after_orders - before_orders,
         "total_raw_orders": after_orders,
     }

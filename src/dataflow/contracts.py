@@ -48,7 +48,8 @@ def validate_orders(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     ts = pd.to_datetime(out["order_purchase_timestamp"], errors="coerce")
     flag(ts.isna(), "invalid_purchase_timestamp")
     rev = pd.to_numeric(out["review_score"], errors="coerce")
-    flag(rev.isna() | (rev < 1) | (rev > 5), "invalid_review_score")
+    has_rev = out["review_score"].notna() & (out["review_score"].astype(str).str.strip() != "")
+    flag(has_rev & (rev.isna() | (rev < 1) | (rev > 5)), "invalid_review_score")
 
     bad_mask = reasons != ""
     valid = out.loc[~bad_mask].drop_duplicates(subset=["order_id"]).copy()

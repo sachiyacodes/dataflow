@@ -12,13 +12,17 @@ DATABASE_URL = os.environ.get("DATABASE_URL")
 pytestmark = pytest.mark.skipif(not DATABASE_URL, reason="Requires DATABASE_URL pointing to Postgres 16")
 
 
-def _pg_totals(url: str) -> tuple[int, float]:
+def _pg_totals(url: str) -> tuple[int, float, int, int]:
     import psycopg
 
     with psycopg.connect(url) as conn, conn.cursor() as cur:
         cur.execute("SELECT COUNT(*), COALESCE(ROUND(SUM(price_brl), 2), 0) FROM raw.raw_order_items")
         r = cur.fetchone()
-        return int(r[0]), float(r[1])
+        cur.execute("SELECT COUNT(*) FROM raw.quarantine_orders")
+        qo = int(cur.fetchone()[0])
+        cur.execute("SELECT COUNT(*) FROM raw.quarantine_order_items")
+        qi = int(cur.fetchone()[0])
+        return int(r[0]), float(r[1]), qo, qi
 
 
 def test_postgres_gates_1_to_5_and_mid_write_rollback(tmp_path):
@@ -32,6 +36,10 @@ def test_postgres_gates_1_to_5_and_mid_write_rollback(tmp_path):
     oid0 = drop1["orders"].loc[0, "order_id"]
     drop1["orders"].loc[0, "order_status"] = "shipped"
     drop1["orders"].loc[0, "review_score"] = 3
+    # Real-world fixture 1: unreviewed order (NULL review_score) must load cleanly
+    drop1["orders"].loc[1, "review_score"] = None
+    # Real-world fixture 2: rejected order ('unavailable') with an item must quarantine its item
+    drop1["orders"].loc[2, "order_status"] = "unavailable"
     drop1["status_events"] = []
     d1 = write_drop(drop1, tmp_path / "m1")
 
