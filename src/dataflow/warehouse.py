@@ -1,0 +1,185 @@
+"""Idempotent incremental watermark loader and star-schema mart builder (SQLite local / Postgres SQL)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sqlite3
+import pandas as pd
+
+from dataflow.contracts import validate_order_items, validate_orders
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS etl_watermarks (
+    pipeline_name TEXT PRIMARY KEY,
+    last_month TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS raw_orders (
+    order_id TEXT PRIMARY KEY,
+    customer_id TEXT NOT NULL,
+    customer_state TEXT NOT NULL,
+    order_status TEXT NOT NULL,
+    order_purchase_timestamp TEXT NOT NULL,
+    order_delivered_customer_date TEXT,
+    order_estimated_delivery_date TEXT,
+    payment_type TEXT,
+    review_score INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS raw_order_items (
+    order_id TEXT NOT NULL,
+    order_item_id INTEGER NOT NULL,
+    product_id TEXT NOT NULL,
+    product_category TEXT NOT NULL,
+    seller_id TEXT NOT NULL,
+    seller_state TEXT NOT NULL,
+    price_brl REAL NOT NULL,
+    freight_brl REAL NOT NULL,
+    PRIMARY KEY (order_id, order_item_id)
+);
+
+CREATE TABLE IF NOT EXISTS raw_fx_rates (
+    rate_date TEXT PRIMARY KEY,
+    brl_per_usd REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS quarantine_orders (
+    batch_month TEXT NOT NULL,
+    order_id TEXT,
+    rejection_reason TEXT NOT NULL
+);
+"""
+
+MARTS_SQL = """
+DROP TABLE IF EXISTS dim_customer;
+CREATE TABLE dim_customer AS
+SELECT DISTINCT customer_id, customer_state FROM raw_orders;
+
+DROP TABLE IF EXISTS dim_seller;
+CREATE TABLE dim_seller AS
+SELECT DISTINCT seller_id, seller_state FROM raw_order_items;
+
+DROP TABLE IF EXISTS dim_product;
+CREATE TABLE dim_product AS
+SELECT DISTINCT product_id, product_category FROM raw_order_items;
+
+DROP TABLE IF EXISTS fct_order_items;
+CREATE TABLE fct_order_items AS
+SELECT
+    i.order_id,
+    i.order_item_id,
+    o.customer_id,
+    o.customer_state,
+    i.seller_id,
+    i.seller_state,
+    i.product_id,
+    i.product_category,
+    substr(o.order_purchase_timestamp, 1, 10) AS order_date,
+    o.order_status,
+    o.payment_type,
+    o.review_score,
+    i.price_brl,
+    i.freight_brl,
+    ROUND(i.price_brl / COALESCE(fx.brl_per_usd, 5.0), 2) AS price_usd,
+    ROUND((julianday(o.order_delivered_customer_date) - julianday(o.order_purchase_timestamp)), 2) AS delivery_days,
+    CASE WHEN julianday(o.order_delivered_customer_date) > julianday(o.order_estimated_delivery_date) THEN 1 ELSE 0 END AS is_late
+FROM raw_order_items i
+INNER JOIN raw_orders o ON i.order_id = o.order_id
+LEFT JOIN raw_fx_rates fx ON substr(o.order_purchase_timestamp, 1, 10) = fx.rate_date;
+"""
+
+
+def init_warehouse(db_path: Path) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(SCHEMA_SQL)
+
+
+def load_monthly_drop(db_path: Path, drop_dir: Path, month: str) -> dict:
+    """Validate, quarantine, idempotently upsert a monthly drop, apply JSON status updates, and rebuild marts."""
+    init_warehouse(db_path)
+    orders_raw = pd.read_csv(drop_dir / "orders.csv")
+    items_raw = pd.read_csv(drop_dir / "order_items.csv")
+    fx_raw = pd.read_csv(drop_dir / "fx_rates.csv")
+    status_events = json.loads((drop_dir / "status_events.json").read_text(encoding="utf-8"))
+
+    orders_ok, orders_bad = validate_orders(orders_raw)
+    items_ok, items_bad = validate_order_items(items_raw)
+
+    with sqlite3.connect(db_path) as conn:
+        before_orders = conn.execute("SELECT COUNT(*) FROM raw_orders").fetchone()[0]
+
+        conn.executemany(
+            """INSERT INTO raw_orders VALUES (?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(order_id) DO UPDATE SET
+                 order_status=excluded.order_status,
+                 order_delivered_customer_date=excluded.order_delivered_customer_date,
+                 review_score=excluded.review_score""",
+            orders_ok[
+                [
+                    "order_id", "customer_id", "customer_state", "order_status",
+                    "order_purchase_timestamp", "order_delivered_customer_date",
+                    "order_estimated_delivery_date", "payment_type", "review_score",
+                ]
+            ].itertuples(index=False, name=None),
+        )
+        conn.executemany(
+            """INSERT INTO raw_order_items VALUES (?,?,?,?,?,?,?,?)
+               ON CONFLICT(order_id, order_item_id) DO UPDATE SET
+                 price_brl=excluded.price_brl, freight_brl=excluded.freight_brl""",
+            items_ok[
+                [
+                    "order_id", "order_item_id", "product_id", "product_category",
+                    "seller_id", "seller_state", "price_brl", "freight_brl",
+                ]
+            ].itertuples(index=False, name=None),
+        )
+        conn.executemany(
+            """INSERT INTO raw_fx_rates VALUES (?,?)
+               ON CONFLICT(rate_date) DO UPDATE SET brl_per_usd=excluded.brl_per_usd""",
+            fx_raw[["rate_date", "brl_per_usd"]].itertuples(index=False, name=None),
+        )
+        if not orders_bad.empty:
+            conn.executemany(
+                "INSERT INTO quarantine_orders VALUES (?,?,?)",
+                [(month, str(r.order_id), str(r.rejection_reason)) for r in orders_bad.itertuples(index=False)],
+            )
+        # Apply late-arriving JSON status events
+        for ev in status_events:
+            conn.execute(
+                "UPDATE raw_orders SET order_status = ? WHERE order_id = ?",
+                (ev["new_status"], ev["order_id"]),
+            )
+        conn.execute(
+            """INSERT INTO etl_watermarks VALUES ('olist_pipeline', ?, datetime('now'))
+               ON CONFLICT(pipeline_name) DO UPDATE SET last_month=excluded.last_month, updated_at=excluded.updated_at""",
+            (month,),
+        )
+        conn.executescript(MARTS_SQL)
+        after_orders = conn.execute("SELECT COUNT(*) FROM raw_orders").fetchone()[0]
+        mart_rows = conn.execute("SELECT COUNT(*) FROM fct_order_items").fetchone()[0]
+
+    return {
+        "month": month,
+        "orders_input": len(orders_raw),
+        "orders_valid": len(orders_ok),
+        "orders_quarantined": len(orders_bad),
+        "items_quarantined": len(items_bad),
+        "new_orders_inserted": after_orders - before_orders,
+        "total_raw_orders": after_orders,
+        "fct_order_items_rows": mart_rows,
+    }
+
+
+def export_marts(db_path: Path, export_dir: Path) -> Path:
+    """Export fct_order_items to Parquet for downstream OptiChain consumption."""
+    export_dir.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db_path) as conn:
+        df = pd.read_sql_query("SELECT * FROM fct_order_items", conn)
+    out = export_dir / "olist_marts.parquet"
+    df.to_parquet(out, index=False)
+    df.to_csv(export_dir / "olist_marts.csv", index=False)
+    return out

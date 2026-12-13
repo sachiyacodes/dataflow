@@ -1,0 +1,9 @@
+name: dataflow_warehouse
+version: "1.0.0"
+config-version: 2
+profile: dataflow
+model-paths: ["models"]
+models:
+  dataflow_warehouse:
+    marts:
+      +materialized: table

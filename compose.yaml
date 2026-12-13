@@ -1,0 +1,15 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: dataflow
+      POSTGRES_PASSWORD: dataflow_local
+      POSTGRES_DB: dataflow
+    ports:
+      - "5432:5432"
+  app:
+    build: .
+    ports:
+      - "8501:8501"
+    depends_on:
+      - postgres
