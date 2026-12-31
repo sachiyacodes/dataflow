@@ -58,7 +58,8 @@ def prepare_olist_monthly_drops(raw_dir: Path, out_dir: Path) -> list[str]:
         m_itm = itm_df[itm_df["order_id"].isin(set(m_ord["order_id"]))]
         m_ord.to_csv(m_dir / "orders.csv", index=False)
         m_itm.to_csv(m_dir / "order_items.csv", index=False)
-        # Neutral 5.0 BRL/USD placeholder for offline replay (no network required)
+        # Fixed 5.0 BRL per USD for every date. This is a placeholder, not a real 2016-2018 exchange rate, so
+        # USD amounts in the marts are only BRL / 5. Use the BRL columns for any real figure.
         dates = pd.to_datetime(m_ord["order_purchase_timestamp"], errors="coerce").dropna().dt.strftime("%Y-%m-%d").unique()
         pd.DataFrame({"rate_date": sorted(dates), "brl_per_usd": 5.0}).to_csv(m_dir / "fx_rates.csv", index=False)
         (m_dir / "status_events.json").write_text(json.dumps([]), encoding="utf-8")

@@ -28,7 +28,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[dev,postgres]" dbt-postgres
+      - run: pip install -e ".[dev,postgres,dbt]"
       - run: ruff check src tests app airflow scripts
       - run: pytest -v -s -rs
       - name: Run dbt build (models + grain/null tests) on Postgres 16

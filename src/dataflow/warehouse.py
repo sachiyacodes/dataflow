@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 import sqlite3
 import pandas as pd
 
-from dataflow.contracts import validate_order_items, validate_orders, validate_orders_schema
+from dataflow.contracts import (
+    validate_order_items,
+    validate_orders,
+    validate_orders_schema,
+    validate_status_events,
+)
 
+
+logger = logging.getLogger(__name__)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS etl_watermarks (
@@ -62,20 +70,72 @@ CREATE TABLE IF NOT EXISTS quarantine_order_items (
     rejection_reason TEXT NOT NULL,
     PRIMARY KEY (batch_month, order_id, order_item_id)
 );
+
+CREATE TABLE IF NOT EXISTS order_status_events (
+    event_id TEXT PRIMARY KEY,
+    order_id TEXT NOT NULL,
+    new_status TEXT NOT NULL,
+    event_timestamp TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_order_status_events_order ON order_status_events (order_id, event_timestamp);
+
+CREATE TABLE IF NOT EXISTS quarantine_status_events (
+    batch_month TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    order_id TEXT NOT NULL,
+    new_status TEXT NOT NULL,
+    event_timestamp TEXT NOT NULL,
+    rejection_reason TEXT NOT NULL,
+    PRIMARY KEY (batch_month, event_id)
+);
 """
 
+# After each load, a key is either in a raw table or in quarantine, never in both.
+CLEAR_RESOLVED_SQL = (
+    "DELETE FROM {schema}quarantine_orders WHERE order_id IN (SELECT order_id FROM {schema}raw_orders)",
+    """DELETE FROM {schema}quarantine_order_items WHERE EXISTS (
+           SELECT 1 FROM {schema}raw_order_items i
+           WHERE i.order_id = {schema}quarantine_order_items.order_id
+             AND i.order_item_id = {schema}quarantine_order_items.order_item_id)""",
+    "DELETE FROM {schema}quarantine_status_events WHERE event_id IN (SELECT event_id FROM {schema}order_status_events)",
+)
+
+# Uses every stored event, so replaying an old month cannot undo a newer status. Equal times: highest event_id wins.
+APPLY_LATEST_STATUS_SQL = """
+UPDATE {schema}raw_orders SET order_status = (
+    SELECT e.new_status FROM {schema}order_status_events e
+    WHERE e.order_id = {schema}raw_orders.order_id
+    ORDER BY e.event_timestamp DESC, e.event_id DESC LIMIT 1
+)
+WHERE order_id IN (SELECT order_id FROM {schema}order_status_events)
+"""
+
+# The dimensions follow the DISTINCT ON models in dbt/models/marts: one row per key.
 MARTS_SQL = """
 DROP TABLE IF EXISTS dim_customer;
 CREATE TABLE dim_customer AS
-SELECT DISTINCT customer_id, customer_state FROM raw_orders;
+SELECT customer_id, customer_state FROM (
+    SELECT customer_id, customer_state,
+           ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY order_purchase_timestamp DESC) AS rn
+    FROM raw_orders
+) WHERE rn = 1;
 
 DROP TABLE IF EXISTS dim_seller;
 CREATE TABLE dim_seller AS
-SELECT DISTINCT seller_id, seller_state FROM raw_order_items;
+SELECT seller_id, seller_state FROM (
+    SELECT seller_id, seller_state,
+           ROW_NUMBER() OVER (PARTITION BY seller_id ORDER BY seller_state) AS rn
+    FROM raw_order_items
+) WHERE rn = 1;
 
 DROP TABLE IF EXISTS dim_product;
 CREATE TABLE dim_product AS
-SELECT DISTINCT product_id, product_category FROM raw_order_items;
+SELECT product_id, product_category FROM (
+    SELECT product_id, product_category,
+           ROW_NUMBER() OVER (PARTITION BY product_id ORDER BY product_category) AS rn
+    FROM raw_order_items
+) WHERE rn = 1;
 
 DROP TABLE IF EXISTS fct_order_items;
 CREATE TABLE fct_order_items AS
@@ -103,6 +163,18 @@ LEFT JOIN raw_fx_rates fx ON substr(o.order_purchase_timestamp, 1, 10) = fx.rate
 """
 
 
+def _warn_rejected_updates(orders_bad: pd.DataFrame, items_bad: pd.DataFrame, loaded_orders: set, loaded_items: set) -> None:
+    """Log rejected rows whose key is already loaded: the loaded version stays and no quarantine row is kept."""
+    for r in orders_bad.itertuples(index=False):
+        if str(r.order_id) in loaded_orders:
+            logger.warning("Order %s: rejected update (%s); loaded version kept", r.order_id, r.rejection_reason)
+    for r in items_bad.itertuples(index=False):
+        if (str(r.order_id), int(r.order_item_id)) in loaded_items:
+            logger.warning(
+                "Item %s/%s: rejected update (%s); loaded version kept", r.order_id, r.order_item_id, r.rejection_reason
+            )
+
+
 def init_warehouse(db_path: Path) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(db_path) as conn:
@@ -126,6 +198,7 @@ def load_monthly_drop(db_path: Path, drop_dir: Path, month: str) -> dict:
     items_orphan["rejection_reason"] = "parent_order_quarantined"
     items_ok = items_ok_raw.loc[~orphan_mask].copy()
     items_bad_all = pd.concat([items_bad, items_orphan], ignore_index=True)
+    events_ok, events_bad = validate_status_events(status_events)
 
     with sqlite3.connect(db_path) as conn:
         before_orders = conn.execute("SELECT COUNT(*) FROM raw_orders").fetchone()[0]
@@ -175,15 +248,34 @@ def load_monthly_drop(db_path: Path, drop_dir: Path, month: str) -> dict:
                     for r in items_bad_all.itertuples(index=False)
                 ],
             )
-        # Apply late-arriving JSON status events
-        for ev in status_events:
-            conn.execute(
-                "UPDATE raw_orders SET order_status = ? WHERE order_id = ?",
-                (ev["new_status"], ev["order_id"]),
-            )
+        conn.executemany(
+            """INSERT INTO order_status_events VALUES (:event_id, :order_id, :new_status, :event_timestamp)
+               ON CONFLICT(event_id) DO NOTHING""",
+            events_ok,
+        )
+        conn.executemany(
+            """INSERT INTO quarantine_status_events
+               VALUES (:batch_month, :event_id, :order_id, :new_status, :event_timestamp, :rejection_reason)
+               ON CONFLICT(batch_month, event_id) DO NOTHING""",
+            [{"batch_month": month, **ev} for ev in events_bad],
+        )
+        _warn_rejected_updates(
+            orders_bad,
+            items_bad_all,
+            {row[0] for row in conn.execute("SELECT order_id FROM quarantine_orders INTERSECT SELECT order_id FROM raw_orders")},
+            set(
+                conn.execute(
+                    """SELECT order_id, order_item_id FROM quarantine_order_items
+                       INTERSECT SELECT order_id, order_item_id FROM raw_order_items"""
+                )
+            ),
+        )
+        for statement in (*CLEAR_RESOLVED_SQL, APPLY_LATEST_STATUS_SQL):
+            conn.execute(statement.format(schema=""))
         conn.execute(
             """INSERT INTO etl_watermarks VALUES ('olist_pipeline', ?, datetime('now'))
-               ON CONFLICT(pipeline_name) DO UPDATE SET last_month=excluded.last_month, updated_at=excluded.updated_at""",
+               ON CONFLICT(pipeline_name) DO UPDATE SET
+                 last_month=MAX(etl_watermarks.last_month, excluded.last_month), updated_at=excluded.updated_at""",
             (month,),
         )
         conn.executescript(MARTS_SQL)
@@ -196,6 +288,7 @@ def load_monthly_drop(db_path: Path, drop_dir: Path, month: str) -> dict:
         "orders_valid": len(orders_ok),
         "orders_quarantined": len(orders_bad),
         "items_quarantined": len(items_bad_all),
+        "status_events_quarantined": len(events_bad),
         "new_orders_inserted": after_orders - before_orders,
         "total_raw_orders": after_orders,
         "fct_order_items_rows": mart_rows,
@@ -250,6 +343,22 @@ CREATE TABLE IF NOT EXISTS raw.quarantine_order_items (
     rejection_reason TEXT NOT NULL,
     PRIMARY KEY (batch_month, order_id, order_item_id)
 );
+CREATE TABLE IF NOT EXISTS raw.order_status_events (
+    event_id TEXT PRIMARY KEY,
+    order_id TEXT NOT NULL,
+    new_status TEXT NOT NULL,
+    event_timestamp TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_order_status_events_order ON raw.order_status_events (order_id, event_timestamp);
+CREATE TABLE IF NOT EXISTS raw.quarantine_status_events (
+    batch_month TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    order_id TEXT NOT NULL,
+    new_status TEXT NOT NULL,
+    event_timestamp TEXT NOT NULL,
+    rejection_reason TEXT NOT NULL,
+    PRIMARY KEY (batch_month, event_id)
+);
 """
 
 
@@ -276,6 +385,7 @@ def load_monthly_drop_postgres(
     items_orphan["rejection_reason"] = "parent_order_quarantined"
     items_ok = items_ok_raw.loc[~orphan_mask].copy()
     items_bad_all = pd.concat([items_bad, items_orphan], ignore_index=True)
+    events_ok, events_bad = validate_status_events(status_events)
 
     with psycopg.connect(database_url) as conn:
         with conn.cursor() as cur:
@@ -335,15 +445,32 @@ def load_monthly_drop_postgres(
                         for r in items_bad_all.itertuples(index=False)
                     ],
                 )
-            for ev in status_events:
-                cur.execute(
-                    "UPDATE raw.raw_orders SET order_status = %s WHERE order_id = %s",
-                    (ev["new_status"], ev["order_id"]),
-                )
+            cur.executemany(
+                """INSERT INTO raw.order_status_events
+                   VALUES (%(event_id)s, %(order_id)s, %(new_status)s, %(event_timestamp)s)
+                   ON CONFLICT (event_id) DO NOTHING""",
+                events_ok,
+            )
+            cur.executemany(
+                """INSERT INTO raw.quarantine_status_events
+                   VALUES (%(batch_month)s, %(event_id)s, %(order_id)s, %(new_status)s, %(event_timestamp)s, %(rejection_reason)s)
+                   ON CONFLICT (batch_month, event_id) DO NOTHING""",
+                [{"batch_month": month, **ev} for ev in events_bad],
+            )
+            cur.execute("SELECT order_id FROM raw.quarantine_orders INTERSECT SELECT order_id FROM raw.raw_orders")
+            loaded_orders = {row[0] for row in cur.fetchall()}
+            cur.execute(
+                """SELECT order_id, order_item_id FROM raw.quarantine_order_items
+                   INTERSECT SELECT order_id, order_item_id FROM raw.raw_order_items"""
+            )
+            _warn_rejected_updates(orders_bad, items_bad_all, loaded_orders, set(cur.fetchall()))
+            for statement in (*CLEAR_RESOLVED_SQL, APPLY_LATEST_STATUS_SQL):
+                cur.execute(statement.format(schema="raw."))
             cur.execute(
                 """INSERT INTO raw.etl_watermarks (pipeline_name, last_month, updated_at)
                    VALUES ('olist_pipeline', %s, NOW())
-                   ON CONFLICT (pipeline_name) DO UPDATE SET last_month = EXCLUDED.last_month, updated_at = NOW()""",
+                   ON CONFLICT (pipeline_name) DO UPDATE SET
+                     last_month = GREATEST(raw.etl_watermarks.last_month, EXCLUDED.last_month), updated_at = NOW()""",
                 (month,),
             )
             cur.execute("SELECT COUNT(*) FROM raw.raw_orders")
@@ -355,6 +482,7 @@ def load_monthly_drop_postgres(
         "orders_valid": len(orders_ok),
         "orders_quarantined": len(orders_bad),
         "items_quarantined": len(items_bad_all),
+        "status_events_quarantined": len(events_bad),
         "new_orders_inserted": after_orders - before_orders,
         "total_raw_orders": after_orders,
     }
