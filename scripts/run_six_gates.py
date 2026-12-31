@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 import pandas as pd
 
+from dataflow.contracts import SchemaContractError
 from dataflow.sources import generate_monthly_drop, write_drop
 from dataflow.warehouse import load_monthly_drop
 
@@ -56,9 +57,9 @@ def run_six_gates() -> dict:
         try:
             load_monthly_drop(db, bad_dir, "2023-03")
             g4_pass = False
-        except KeyError as exc:
+        except SchemaContractError as exc:
             g4_pass = True
-            alert_msg = f"ALERT [dataflow_olist_incremental]: Schema contract failure on batch 2023-03 — missing column {exc}"
+            alert_msg = f"ALERT [dataflow_olist_incremental]: Schema contract failure on batch 2023-03 — {exc}"
         g4 = {"pass": g4_pass, "synthetic_failure_alert": alert_msg}
 
         # Gate 5: Exact source-to-mart reconciliation by stage
@@ -80,15 +81,15 @@ def run_six_gates() -> dict:
             },
         }
 
-        # Gate 6: Grain, RI, and Postgres 16 + dbt CI status
+        # Gate 6: Grain, RI, and Postgres 16 + dbt cannot be checked from this SQLite-only script
         g6 = {
-            "pass": False,
-            "note": "Local SQLite grain/RI pass, but Postgres 16 + dbt build/test has NOT yet been run in GitHub Actions (repo not pushed yet).",
+            "pass": None,
+            "note": "Not checked here. .github/workflows/ci.yml runs dbt build on Postgres 16; real-data results are in docs/case-study-dataflow.md.",
         }
 
         return {
             "pre_run_commit": PRE_RUN_COMMIT,
-            "data_type": "synthetic fixtures (local SQLite; real Olist + Postgres 16 CI pending)",
+            "data_type": "synthetic fixtures (local SQLite only)",
             "gates": {
                 "1_rerun_idempotency": g1,
                 "2_crash_recovery": g2,

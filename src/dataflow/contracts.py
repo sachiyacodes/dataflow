@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pandas as pd
 
 
@@ -77,4 +79,48 @@ def validate_order_items(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     valid = out.loc[~bad_mask].drop_duplicates(subset=["order_id", "order_item_id"]).copy()
     quarantined = out.loc[bad_mask].copy()
     quarantined["rejection_reason"] = reasons.loc[bad_mask]
+    return valid, quarantined
+
+
+def _utc_timestamp(value: object) -> str | None:
+    """Return an ISO 8601 timestamp in one fixed UTC format (so text order is time order), or None if invalid."""
+    try:
+        ts = datetime.fromisoformat(value)
+        ts = ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts.astimezone(timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return ts.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def validate_status_events(events: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Split status events into (valid, quarantined with rejection_reason). Valid timestamps are normalised to UTC."""
+    valid, quarantined = [], []
+    for position, ev in enumerate(events, start=1):
+        event_id = str(ev.get("event_id") or "").strip()
+        order_id = str(ev.get("order_id") or "").strip()
+        status = ev.get("new_status")
+        event_ts = _utc_timestamp(ev.get("event_timestamp"))
+        reasons = []
+        if not event_id:
+            reasons.append("missing_event_id")
+        if not order_id:
+            reasons.append("missing_order_id")
+        if not isinstance(status, str) or status not in VALID_STATUSES:
+            reasons.append("invalid_event_status")
+        if event_ts is None:
+            reasons.append("invalid_event_timestamp")
+        if reasons:
+            quarantined.append(
+                {
+                    "event_id": event_id or f"missing-id-{position}",
+                    "order_id": order_id,
+                    "new_status": str(status),
+                    "event_timestamp": str(ev.get("event_timestamp")),
+                    "rejection_reason": "; ".join(reasons),
+                }
+            )
+        else:
+            valid.append(
+                {"event_id": event_id, "order_id": order_id, "new_status": status, "event_timestamp": event_ts}
+            )
     return valid, quarantined
